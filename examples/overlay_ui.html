@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        
+        html, body {
+            width: 100%;
+            height: 100%;
+            background-color: transparent;
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            overflow: hidden;
+            /* Allow mouse events to pass through transparent areas */
+            pointer-events: none;
+        }
+        
+        /* UI elements capture mouse events */
+        .ui-panel {
+            pointer-events: auto;
+            background: rgba(20, 20, 25, 0.85);
+            backdrop-filter: blur(10px);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            border-radius: 8px;
+            padding: 16px;
+            color: white;
+            box-shadow: 0 4px 20px rgba(0, 0, 0, 0.3);
+        }
+        
+        /* Top-left: Title bar */
+        .title-bar {
+            position: absolute;
+            top: 16px;
+            left: 16px;
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }
+        
+        .title-bar h1 {
+            font-size: 18px;
+            font-weight: 600;
+            margin: 0;
+        }
+        
+        .title-bar .badge {
+            background: linear-gradient(135deg, #6366f1, #8b5cf6);
+            padding: 4px 10px;
+            border-radius: 12px;
+            font-size: 11px;
+            font-weight: 500;
+        }
+        
+        /* Top-right: Toolbar */
+        .toolbar {
+            position: absolute;
+            top: 16px;
+            right: 16px;
+            display: flex;
+            gap: 8px;
+        }
+        
+        .toolbar button {
+            pointer-events: auto;
+            background: rgba(255, 255, 255, 0.1);
+            border: 1px solid rgba(255, 255, 255, 0.15);
+            border-radius: 6px;
+            padding: 8px 14px;
+            color: white;
+            cursor: pointer;
+            font-size: 13px;
+            transition: all 0.15s;
+        }
+        
+        .toolbar button:hover {
+            background: rgba(255, 255, 255, 0.2);
+            border-color: rgba(255, 255, 255, 0.25);
+        }
+        
+        .toolbar button.active {
+            background: linear-gradient(135deg, #6366f1, #8b5cf6);
+            border-color: transparent;
+        }
+        
+        /* Bottom-left: Properties panel */
+        .properties {
+            position: absolute;
+            bottom: 16px;
+            left: 16px;
+            width: 280px;
+        }
+        
+        .properties h2 {
+            font-size: 13px;
+            font-weight: 600;
+            color: rgba(255, 255, 255, 0.6);
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            margin-bottom: 12px;
+        }
+        
+        .property-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 8px 0;
+            border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+        }
+        
+        .property-row:last-child {
+            border-bottom: none;
+        }
+        
+        .property-label {
+            font-size: 13px;
+            color: rgba(255, 255, 255, 0.7);
+        }
+        
+        .property-value {
+            font-size: 13px;
+            font-weight: 500;
+            color: white;
+        }
+        
+        /* Bottom-right: Status */
+        .status {
+            position: absolute;
+            bottom: 16px;
+            right: 16px;
+            font-size: 12px;
+            padding: 10px 14px;
+        }
+        
+        .status-dot {
+            display: inline-block;
+            width: 8px;
+            height: 8px;
+            background: #22c55e;
+            border-radius: 50%;
+            margin-right: 8px;
+            animation: pulse 2s infinite;
+        }
+        
+        @keyframes pulse {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.5; }
+        }
+        
+        /* Center message (for demo) */
+        .center-message {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            text-align: center;
+            pointer-events: none;
+        }
+        
+        .center-message h2 {
+            font-size: 24px;
+            font-weight: 300;
+            color: rgba(255, 255, 255, 0.3);
+            margin-bottom: 8px;
+        }
+        
+        .center-message p {
+            font-size: 14px;
+            color: rgba(255, 255, 255, 0.2);
+        }
+    </style>
+</head>
+<body>
+    <!-- Title bar -->
+    <div class="ui-panel title-bar">
+        <h1>Atelier</h1>
+        <span class="badge">wgpu + wry</span>
+    </div>
+    
+    <!-- Toolbar -->
+    <div class="toolbar">
+        <button class="active">Select</button>
+        <button>Move</button>
+        <button>Rotate</button>
+        <button>Scale</button>
+    </div>
+    
+    <!-- Properties panel -->
+    <div class="ui-panel properties">
+        <h2>Properties</h2>
+        <div class="property-row">
+            <span class="property-label">Renderer</span>
+            <span class="property-value">wgpu (native)</span>
+        </div>
+        <div class="property-row">
+            <span class="property-label">UI Layer</span>
+            <span class="property-value">wry WebView</span>
+        </div>
+        <div class="property-row">
+            <span class="property-label">Compositing</span>
+            <span class="property-value">with_transparent(true)</span>
+        </div>
+        <div class="property-row">
+            <span class="property-label">Window</span>
+            <span class="property-value">winit + clip_children(false)</span>
+        </div>
+    </div>
+    
+    <!-- Status -->
+    <div class="ui-panel status">
+        <span class="status-dot"></span>
+        GPU rendering active
+    </div>
+    
+    <!-- Center hint -->
+    <div class="center-message">
+        <h2>← Rotating Cube Behind UI →</h2>
+        <p>Transparent WebView areas reveal wgpu rendering</p>
+    </div>
+    
+    <script>
+        // Demo: Make toolbar buttons toggle active state
+        document.querySelectorAll('.toolbar button').forEach(btn => {
+            btn.addEventListener('click', () => {
+                document.querySelectorAll('.toolbar button').forEach(b => b.classList.remove('active'));
+                btn.classList.add('active');
+            });
+        });
+    </script>
+</body>
+</html>

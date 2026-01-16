@@ -168,23 +168,26 @@ impl ApplicationHandler for State {
     }
 
     let window = Arc::new(event_loop.create_window(attributes).unwrap());
+    let window_size = window.inner_size();
 
     let gfx_state = GfxState::new(Arc::clone(&window));
 
     let webview = WebViewBuilder::new()
       .with_bounds(Rect {
-        position: LogicalPosition::new(100, 100).into(),
-        size: LogicalSize::new(200, 200).into(),
+        position: LogicalPosition::new(0, 0).into(),
+        size: LogicalSize::new(window_size.width, window_size.height).into(),
       })
       .with_transparent(true)
       .with_html(
         r#"<html>
-                    <body style="background-color:rgba(87,87,87,0.5);"></body>
-                    <script>
-                        window.onload = function() {
-                            document.body.innerText = `hello, ${navigator.userAgent}`;
-                        };
-                    </script>
+                    <body style="background-color:transparent;">
+                      <div style="position:absolute; top:20px; left:20px; padding:10px; background:rgba(0,0,0,0.7); color:white; border-radius:5px;">
+                        Fullscreen transparent WebView overlay
+                      </div>
+                      <div style="position:absolute; bottom:20px; right:20px; padding:10px; background:rgba(255,255,255,0.8); color:black; border-radius:5px;">
+                        GPU triangle renders behind this
+                      </div>
+                    </body>
                 </html>"#,
       )
       .build_as_child(&window)

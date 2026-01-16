@@ -52,12 +52,65 @@ impl From<windows::core::Error> for Error {
   }
 }
 
+// ============================================================================
+// Composition Controller Input Forwarding
+// ============================================================================
+// In composition mode, WebView2 renders to a DirectComposition visual but
+// doesn't receive input directly. The container window must forward mouse
+// input via SendMouseInput. This storage allows the container window's
+// WndProc to find its associated composition controller.
+
+use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2CompositionController;
+use std::sync::Mutex as StdMutex;
+use std::collections::HashMap;
+
+/// Wrapper to make ICoreWebView2CompositionController Send+Sync
+/// SAFETY: WebView2 COM objects are thread-safe (they use STA/MTA)
+struct SendableCompositionController(ICoreWebView2CompositionController);
+unsafe impl Send for SendableCompositionController {}
+unsafe impl Sync for SendableCompositionController {}
+
+/// Global storage for composition controller per container HWND
+static COMPOSITION_CONTROLLERS: std::sync::OnceLock<
+  StdMutex<HashMap<isize, SendableCompositionController>>
+> = std::sync::OnceLock::new();
+
+/// Store a composition controller for a container HWND (for input forwarding)
+fn store_composition_controller_for_hwnd(hwnd: HWND, controller: &ICoreWebView2CompositionController) {
+  let map = COMPOSITION_CONTROLLERS.get_or_init(|| StdMutex::new(HashMap::new()));
+  if let Ok(mut guard) = map.lock() {
+    guard.insert(hwnd.0 as isize, SendableCompositionController(controller.clone()));
+  }
+  // Debug log
+  #[cfg(debug_assertions)]
+  eprintln!("[wry] Registered composition controller for HWND {:#x}", hwnd.0 as isize);
+}
+
+/// Get the composition controller for a container HWND
+fn get_composition_controller_for_hwnd(hwnd: HWND) -> Option<ICoreWebView2CompositionController> {
+  COMPOSITION_CONTROLLERS.get()?.lock().ok()?.get(&(hwnd.0 as isize)).map(|s| s.0.clone())
+}
+
+/// Remove the composition controller for a container HWND (on drop)
+fn remove_composition_controller_for_hwnd(hwnd: HWND) {
+  if let Some(map) = COMPOSITION_CONTROLLERS.get() {
+    if let Ok(mut guard) = map.lock() {
+      guard.remove(&(hwnd.0 as isize));
+    }
+  }
+}
+
+// ============================================================================
+
 pub(crate) struct InnerWebView {
   id: String,
   parent: RefCell<HWND>,
   hwnd: HWND,
   is_child: bool,
   pub controller: ICoreWebView2Controller,
+  /// The composition controller, only present when composition mode is enabled.
+  /// Use this to set the RootVisualTarget and forward input events.
+  pub composition_controller: Option<ICoreWebView2CompositionController>,
   pub webview: ICoreWebView2,
   pub env: ICoreWebView2Environment,
   // Store FileDropController in here to make sure it gets dropped when
@@ -68,6 +121,10 @@ pub(crate) struct InnerWebView {
 
 impl Drop for InnerWebView {
   fn drop(&mut self) {
+    // Clean up composition controller registration
+    if self.composition_controller.is_some() {
+      remove_composition_controller_for_hwnd(self.hwnd);
+    }
     let _ = unsafe { self.controller.Close() };
     if self.is_child {
       let _ = unsafe { DestroyWindow(self.hwnd) };
@@ -113,7 +170,7 @@ impl InnerWebView {
   ) -> Result<Self> {
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
 
-    let hwnd = Self::create_container_hwnd(parent, &attributes, is_child)?;
+    let hwnd = Self::create_container_hwnd(parent, &attributes, &pl_attrs, is_child)?;
 
     let drop_handler = attributes.drag_drop_handler.take();
     let bounds = attributes.bounds;
@@ -134,7 +191,18 @@ impl InnerWebView {
     } else {
       Self::create_environment(&attributes, pl_attrs.clone())?
     };
-    let controller = Self::create_controller(hwnd, &env, attributes.incognito, background_color)?;
+    
+    // Create either a composition controller or a regular controller based on the flag
+    let (controller, composition_controller) = if pl_attrs.use_composition_controller {
+      let (ctrl, comp_ctrl) = Self::create_composition_controller(hwnd, &env, attributes.incognito, background_color)?;
+      // Register the composition controller so the container window can forward mouse input
+      store_composition_controller_for_hwnd(hwnd, &comp_ctrl);
+      (ctrl, Some(comp_ctrl))
+    } else {
+      let ctrl = Self::create_controller(hwnd, &env, attributes.incognito, background_color)?;
+      (ctrl, None)
+    };
+    
     let webview = Self::init_webview(
       parent,
       hwnd,
@@ -161,6 +229,7 @@ impl InnerWebView {
       parent: RefCell::new(parent),
       hwnd,
       controller,
+      composition_controller,
       is_child,
       webview,
       env,
@@ -180,6 +249,7 @@ impl InnerWebView {
   fn create_container_hwnd(
     parent: HWND,
     attributes: &WebViewAttributes,
+    _pl_attrs: &super::PlatformSpecificWebViewAttributes,
     is_child: bool,
   ) -> Result<HWND> {
     unsafe extern "system" fn default_window_proc(
@@ -188,6 +258,95 @@ impl InnerWebView {
       wparam: WPARAM,
       lparam: LPARAM,
     ) -> LRESULT {
+      use webview2_com::Microsoft::Web::WebView2::Win32::*;
+      use windows::Win32::Foundation::POINT;
+      
+      // Windows message constants
+      const WM_MOUSEMOVE: u32 = 0x0200;
+      const WM_LBUTTONDOWN: u32 = 0x0201;
+      const WM_LBUTTONUP: u32 = 0x0202;
+      const WM_LBUTTONDBLCLK: u32 = 0x0203;
+      const WM_RBUTTONDOWN: u32 = 0x0204;
+      const WM_RBUTTONUP: u32 = 0x0205;
+      const WM_RBUTTONDBLCLK: u32 = 0x0206;
+      const WM_MBUTTONDOWN: u32 = 0x0207;
+      const WM_MBUTTONUP: u32 = 0x0208;
+      const WM_MBUTTONDBLCLK: u32 = 0x0209;
+      const WM_MOUSEWHEEL: u32 = 0x020A;
+      const WM_XBUTTONDOWN: u32 = 0x020B;
+      const WM_XBUTTONUP: u32 = 0x020C;
+      const WM_XBUTTONDBLCLK: u32 = 0x020D;
+      const WM_MOUSEHWHEEL: u32 = 0x020E;
+      const WM_MOUSELEAVE: u32 = 0x02A3;
+      // Mouse key flags
+      const MK_LBUTTON: u32 = 0x0001;
+      const MK_RBUTTON: u32 = 0x0002;
+      const MK_SHIFT: u32 = 0x0004;
+      const MK_CONTROL: u32 = 0x0008;
+      const MK_MBUTTON: u32 = 0x0010;
+      const MK_XBUTTON1: u32 = 0x0020;
+      const MK_XBUTTON2: u32 = 0x0040;
+      
+      // Forward mouse input to composition controller if present
+      // This is needed for CSS :hover to work in composition mode
+      let event_kind = match msg {
+        WM_MOUSEMOVE => Some(COREWEBVIEW2_MOUSE_EVENT_KIND_MOVE),
+        WM_LBUTTONDOWN => Some(COREWEBVIEW2_MOUSE_EVENT_KIND_LEFT_BUTTON_DOWN),
+        WM_LBUTTONUP => Some(COREWEBVIEW2_MOUSE_EVENT_KIND_LEFT_BUTTON_UP),
+        WM_LBUTTONDBLCLK => Some(COREWEBVIEW2_MOUSE_EVENT_KIND_LEFT_BUTTON_DOUBLE_CLICK),
+        WM_RBUTTONDOWN => Some(COREWEBVIEW2_MOUSE_EVENT_KIND_RIGHT_BUTTON_DOWN),
+        WM_RBUTTONUP => Some(COREWEBVIEW2_MOUSE_EVENT_KIND_RIGHT_BUTTON_UP),
+        WM_RBUTTONDBLCLK => Some(COREWEBVIEW2_MOUSE_EVENT_KIND_RIGHT_BUTTON_DOUBLE_CLICK),
+        WM_MBUTTONDOWN => Some(COREWEBVIEW2_MOUSE_EVENT_KIND_MIDDLE_BUTTON_DOWN),
+        WM_MBUTTONUP => Some(COREWEBVIEW2_MOUSE_EVENT_KIND_MIDDLE_BUTTON_UP),
+        WM_MBUTTONDBLCLK => Some(COREWEBVIEW2_MOUSE_EVENT_KIND_MIDDLE_BUTTON_DOUBLE_CLICK),
+        WM_MOUSEWHEEL => Some(COREWEBVIEW2_MOUSE_EVENT_KIND_WHEEL),
+        WM_MOUSEHWHEEL => Some(COREWEBVIEW2_MOUSE_EVENT_KIND_HORIZONTAL_WHEEL),
+        WM_MOUSELEAVE => Some(COREWEBVIEW2_MOUSE_EVENT_KIND_LEAVE),
+        WM_XBUTTONDOWN => Some(COREWEBVIEW2_MOUSE_EVENT_KIND_X_BUTTON_DOWN),
+        WM_XBUTTONUP => Some(COREWEBVIEW2_MOUSE_EVENT_KIND_X_BUTTON_UP),
+        WM_XBUTTONDBLCLK => Some(COREWEBVIEW2_MOUSE_EVENT_KIND_X_BUTTON_DOUBLE_CLICK),
+        _ => None,
+      };
+      
+      if let Some(event_kind) = event_kind {
+        if let Some(controller) = get_composition_controller_for_hwnd(hwnd) {
+          let mut point = POINT {
+            x: (lparam.0 & 0xFFFF) as i16 as i32,
+            y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+          };
+          
+          // For leave messages, point is invalid
+          if msg == WM_MOUSELEAVE {
+            point = POINT { x: 0, y: 0 };
+          }
+          
+          // Extract mouse data (wheel delta or X button)
+          let mouse_data = if msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL {
+            ((wparam.0 >> 16) & 0xFFFF) as i16 as u32
+          } else if msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP || msg == WM_XBUTTONDBLCLK {
+            ((wparam.0 >> 16) & 0xFFFF) as u32
+          } else {
+            0
+          };
+          
+          // Extract virtual keys
+          let mut vkeys = COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS::default();
+          let wparam_low = (wparam.0 & 0xFFFF) as u32;
+          if wparam_low & MK_CONTROL != 0 { vkeys |= COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_CONTROL; }
+          if wparam_low & MK_SHIFT != 0 { vkeys |= COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_SHIFT; }
+          if wparam_low & MK_LBUTTON != 0 { vkeys |= COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_LEFT_BUTTON; }
+          if wparam_low & MK_MBUTTON != 0 { vkeys |= COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_MIDDLE_BUTTON; }
+          if wparam_low & MK_RBUTTON != 0 { vkeys |= COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_RIGHT_BUTTON; }
+          if wparam_low & MK_XBUTTON1 != 0 { vkeys |= COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_X_BUTTON1; }
+          if wparam_low & MK_XBUTTON2 != 0 { vkeys |= COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_X_BUTTON2; }
+          
+          let _ = controller.SendMouseInput(event_kind, vkeys, mouse_data, point);
+        }
+      }
+      
+      // WM_SETFOCUS handling
+      const WM_SETFOCUS: u32 = 0x0007;
       if msg == WM_SETFOCUS {
         // Fix https://github.com/DioxusLabs/dioxus/issues/2900
         // Get the first child window of the window
@@ -246,9 +405,14 @@ impl InnerWebView {
       (0, 0, width, height)
     };
 
+    // In composition mode, we don't need special window styles.
+    // The DirectComposition target will handle rendering.
+    // Note: WS_EX_NOREDIRECTIONBITMAP was tried but caused issues with DComp rendering.
+    let ex_style = WINDOW_EX_STYLE::default();
+
     let hwnd = unsafe {
       CreateWindowExW(
-        WINDOW_EX_STYLE::default(),
+        ex_style,
         class_name,
         PCWSTR::null(),
         window_styles,
@@ -408,6 +572,66 @@ impl InnerWebView {
     }
 
     webview2_com::wait_with_pump(rx)?.map_err(Into::into)
+  }
+
+  /// Creates a composition controller for visual hosting scenarios.
+  /// 
+  /// The composition controller allows rendering the WebView into a DirectComposition
+  /// visual tree, enabling zero-copy GPU compositing with other native visuals.
+  /// 
+  /// Returns both the composition controller and the regular controller (obtained via cast).
+  #[inline]
+  fn create_composition_controller(
+    hwnd: HWND,
+    env: &ICoreWebView2Environment,
+    incognito: bool,
+    background_color: Option<(u8, u8, u8, u8)>,
+  ) -> Result<(ICoreWebView2Controller, ICoreWebView2CompositionController)> {
+    let (tx, rx) = mpsc::channel();
+    let env3 = env.cast::<ICoreWebView2Environment3>()?;
+    let env10 = env.cast::<ICoreWebView2Environment10>();
+
+    // Create the composition controller handler
+    let handler = CreateCoreWebView2CompositionControllerCompletedHandler::create(Box::new(
+      move |error_code, composition_controller| {
+        error_code?;
+        tx.send(composition_controller.ok_or_else(|| windows::core::Error::from(E_POINTER)))
+          .map_err(|_| windows::core::Error::from(E_UNEXPECTED))
+      },
+    ));
+
+    unsafe {
+      if let Ok(env10) = env10 {
+        let controller_opts = env10.CreateCoreWebView2ControllerOptions()?;
+
+        if let Some((r, g, b, mut a)) = background_color {
+          if let Ok(opts3) = controller_opts.cast::<ICoreWebView2ControllerOptions3>() {
+            if a != 0 {
+              a = 255;
+            }
+            opts3.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
+              R: r,
+              G: g,
+              B: b,
+              A: a,
+            })?;
+          }
+        }
+
+        controller_opts.SetIsInPrivateModeEnabled(incognito)?;
+        env10.CreateCoreWebView2CompositionControllerWithOptions(hwnd, &controller_opts, &handler)?;
+      } else {
+        env3.CreateCoreWebView2CompositionController(hwnd, &handler)?;
+      }
+    }
+
+    let composition_controller: ICoreWebView2CompositionController = 
+      webview2_com::wait_with_pump(rx)?.map_err(Into::<Error>::into)?;
+    
+    // The composition controller implements ICoreWebView2Controller, so we can cast to it
+    let controller = composition_controller.cast::<ICoreWebView2Controller>()?;
+    
+    Ok((controller, composition_controller))
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -1351,8 +1575,30 @@ impl InnerWebView {
 
 /// Public APIs
 impl InnerWebView {
-  pub fn id(&self) -> crate::WebViewId {
+  pub fn id(&self) -> crate::WebViewId<'_> {
     &self.id
+  }
+
+  /// Returns the container HWND used by this webview.
+  /// 
+  /// In composition mode, this is the HWND that the WebView2 composition controller
+  /// was created for. You should create your DirectComposition target on this HWND
+  /// (or its parent) for proper visual integration.
+  pub fn container_hwnd(&self) -> isize {
+    self.hwnd.0 as isize
+  }
+
+  /// Returns the composition controller if the webview was created in composition mode.
+  /// 
+  /// The composition controller allows you to:
+  /// - Set `RootVisualTarget` to connect the WebView to a DirectComposition visual tree
+  /// - Forward mouse input via `SendMouseInput`
+  /// - Forward pointer/touch input via `SendPointerInput`
+  /// - Handle cursor changes via `add_CursorChanged`
+  /// 
+  /// Returns `None` if the webview was not created with `with_composition_controller(true)`.
+  pub fn composition_controller(&self) -> Option<&ICoreWebView2CompositionController> {
+    self.composition_controller.as_ref()
   }
 
   pub fn eval(

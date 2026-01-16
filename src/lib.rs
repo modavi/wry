@@ -396,7 +396,7 @@ pub use self::webview2::ScrollBarStyle;
 use self::webview2::*;
 #[cfg(target_os = "windows")]
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-  ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Environment,
+  ICoreWebView2, ICoreWebView2CompositionController, ICoreWebView2Controller, ICoreWebView2Environment,
 };
 
 use std::{borrow::Cow, collections::HashMap, path::PathBuf, rc::Rc};
@@ -409,6 +409,11 @@ pub use error::*;
 pub use http;
 pub use proxy::{ProxyConfig, ProxyEndpoint};
 pub use web_context::WebContext;
+
+/// Re-export webview2-com for Windows-specific operations.
+/// Users can access WebView2 types like `ICoreWebView2CompositionController` through this.
+#[cfg(target_os = "windows")]
+pub use webview2_com;
 
 #[cfg(target_os = "ios")]
 pub type InputAccessoryViewBuilder =
@@ -1638,6 +1643,10 @@ pub(crate) struct PlatformSpecificWebViewAttributes {
   extension_path: Option<PathBuf>,
   default_context_menus: bool,
   environment: Option<ICoreWebView2Environment>,
+  /// Use composition controller mode for DirectComposition integration.
+  /// When true, creates ICoreWebView2CompositionController instead of ICoreWebView2Controller.
+  /// This enables zero-copy GPU compositing with other DComp visuals.
+  pub(crate) use_composition_controller: bool,
 }
 
 #[cfg(windows)]
@@ -1653,6 +1662,7 @@ impl Default for PlatformSpecificWebViewAttributes {
       browser_extensions_enabled: false,
       extension_path: None,
       environment: None,
+      use_composition_controller: false,
     }
   }
 }
@@ -1729,6 +1739,21 @@ pub trait WebViewBuilderExtWindows {
   /// Set the environment for the webview.
   /// Useful if you need to share the same environment, for instance when using the [`WebViewBuilder::with_new_window_req_handler`].
   fn with_environment(self, environment: ICoreWebView2Environment) -> Self;
+
+  /// Use composition controller mode for DirectComposition integration.
+  ///
+  /// When enabled, creates `ICoreWebView2CompositionController` instead of `ICoreWebView2Controller`.
+  /// This enables zero-copy GPU compositing with other DirectComposition visuals, allowing you to
+  /// layer native GPU content (e.g., from wgpu) behind or in front of the WebView without copies.
+  ///
+  /// **Important:** When using composition mode:
+  /// - You must manually forward mouse/pointer input using `SendMouseInput`/`SendPointerInput`
+  /// - You must set a `RootVisualTarget` (an `IDCompositionVisual` or `IUnknown` visual)
+  /// - The webview will not receive input or render without proper visual tree setup
+  ///
+  /// This is an advanced feature for apps that need to composite the WebView with native GPU content.
+  /// The default value is `false`.
+  fn with_composition_controller(self, enabled: bool) -> Self;
 }
 
 #[cfg(windows)]
@@ -1775,6 +1800,11 @@ impl WebViewBuilderExtWindows for WebViewBuilder<'_> {
 
   fn with_environment(mut self, environment: ICoreWebView2Environment) -> Self {
     self.platform_specific.environment.replace(environment);
+    self
+  }
+
+  fn with_composition_controller(mut self, enabled: bool) -> Self {
+    self.platform_specific.use_composition_controller = enabled;
     self
   }
 }
@@ -2218,6 +2248,24 @@ pub trait WebViewExtWindows {
   /// Returns the WebView2 controller.
   fn controller(&self) -> ICoreWebView2Controller;
 
+  /// Returns the composition controller if the webview was created in composition mode.
+  /// 
+  /// The composition controller allows you to:
+  /// - Set `RootVisualTarget` to connect the WebView to a DirectComposition visual tree
+  /// - Forward mouse input via `SendMouseInput`
+  /// - Forward pointer/touch input via `SendPointerInput`
+  /// - Handle cursor changes via `add_CursorChanged`
+  /// 
+  /// Returns `None` if the webview was not created with `with_composition_controller(true)`.
+  fn composition_controller(&self) -> Option<ICoreWebView2CompositionController>;
+
+  /// Returns the container HWND used by this webview.
+  /// 
+  /// In composition mode, this is the HWND that the WebView2 composition controller
+  /// was created for. You should create your DirectComposition target on this HWND
+  /// (or its parent) for proper visual integration.
+  fn container_hwnd(&self) -> isize;
+
   /// Webview environment.
   fn environment(&self) -> ICoreWebView2Environment;
 
@@ -2252,6 +2300,14 @@ pub trait WebViewExtWindows {
 impl WebViewExtWindows for WebView {
   fn controller(&self) -> ICoreWebView2Controller {
     self.webview.controller.clone()
+  }
+
+  fn composition_controller(&self) -> Option<ICoreWebView2CompositionController> {
+    self.webview.composition_controller().cloned()
+  }
+
+  fn container_hwnd(&self) -> isize {
+    self.webview.container_hwnd()
   }
 
   fn environment(&self) -> ICoreWebView2Environment {
